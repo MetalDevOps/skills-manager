@@ -131,7 +131,7 @@ export function ProjectDetail() {
 
   const handleUpdateCenter = async (skill: ProjectSkill) => {
     if (!id) return;
-    setUpdatingCenterSkill(skill.dir_name);
+    setUpdatingCenterSkill(skill.path);
     try {
       await api.updateProjectSkillToCenter(id, skill.dir_name);
       toast.success(t("project.updateCenterSuccess", { name: skill.name }));
@@ -145,7 +145,7 @@ export function ProjectDetail() {
 
   const handleUpdateProject = async (skill: ProjectSkill) => {
     if (!id) return;
-    setUpdatingProjectSkill(skill.dir_name);
+    setUpdatingProjectSkill(skill.path);
     try {
       await api.updateProjectSkillFromCenter(id, skill.dir_name);
       if (skill.sync_status === "project_newer") {
@@ -163,7 +163,7 @@ export function ProjectDetail() {
 
   const handleToggleSkill = async (skill: ProjectSkill) => {
     if (!id) return;
-    setTogglingSkill(skill.dir_name);
+    setTogglingSkill(skill.path);
     try {
       await api.toggleProjectSkill(id, skill.dir_name, !skill.enabled);
       if (skill.enabled) {
@@ -308,9 +308,9 @@ export function ProjectDetail() {
           )}
         >
           {filtered.map((skill) => {
-            const isUpdatingCenter = updatingCenterSkill === skill.dir_name;
-            const isUpdatingProject = updatingProjectSkill === skill.dir_name;
-            const isToggling = togglingSkill === skill.dir_name;
+            const isUpdatingCenter = updatingCenterSkill === skill.path;
+            const isUpdatingProject = updatingProjectSkill === skill.path;
+            const isToggling = togglingSkill === skill.path;
             const canUpdateCenter =
               skill.sync_status === "project_only" ||
               skill.sync_status === "project_newer" ||
@@ -324,7 +324,7 @@ export function ProjectDetail() {
             if (viewMode === "grid") {
               return (
                 <div
-                  key={skill.dir_name}
+                  key={skill.path}
                   className={cn(
                     "app-panel group relative flex flex-col overflow-hidden transition-all hover:border-border hover:bg-surface-hover",
                     skill.enabled && "border-l-2 border-l-accent",
@@ -433,7 +433,7 @@ export function ProjectDetail() {
             // List view
             return (
               <div
-                key={skill.dir_name}
+                key={skill.path}
                 className={cn(
                   "app-panel group flex items-center gap-3.5 rounded-xl border-transparent px-3.5 py-3 transition-all hover:border-border hover:bg-surface-hover",
                   skill.enabled && "border-l-2 border-l-accent",

@@ -7,6 +7,8 @@ use tauri::State;
 use crate::core::{error::AppError, installer, project_scanner, sync_engine};
 use crate::core::skill_store::{ProjectRecord, SkillRecord, SkillStore};
 
+const PROJECT_LAYOUTS: [&str; 2] = [".claude", ".agents"];
+
 #[derive(Serialize)]
 pub struct ProjectDto {
     pub id: String,
@@ -25,6 +27,12 @@ pub struct ProjectSkillDocumentDto {
     pub content: String,
 }
 
+#[derive(Debug, Clone)]
+struct ProjectLayoutRoots {
+    skills_root: PathBuf,
+    disabled_root: PathBuf,
+}
+
 fn project_to_dto(rec: &ProjectRecord) -> ProjectDto {
     let skill_count = project_scanner::read_project_skills(Path::new(&rec.path)).len();
     ProjectDto {
@@ -36,6 +44,47 @@ fn project_to_dto(rec: &ProjectRecord) -> ProjectDto {
         created_at: rec.created_at,
         updated_at: rec.updated_at,
     }
+}
+
+fn project_layout_roots(project_path: &Path) -> Vec<ProjectLayoutRoots> {
+    PROJECT_LAYOUTS
+        .iter()
+        .map(|layout| {
+            let root = project_path.join(layout);
+            ProjectLayoutRoots {
+                skills_root: root.join("skills"),
+                disabled_root: root.join("skills-disabled"),
+            }
+        })
+        .collect()
+}
+
+fn first_existing_skills_root(project_path: &Path) -> Option<ProjectLayoutRoots> {
+    project_layout_roots(project_path)
+        .into_iter()
+        .find(|roots| roots.skills_root.is_dir())
+}
+
+fn find_skill_dir_in_project(
+    project_path: &Path,
+    skill_dir_name: &str,
+) -> Result<(PathBuf, PathBuf), AppError> {
+    let roots = project_layout_roots(project_path);
+    for root in &roots {
+        let enabled = root.skills_root.join(skill_dir_name);
+        if enabled.is_dir() {
+            ensure_dir_within_root(&enabled, &root.skills_root)?;
+            return Ok((enabled, root.skills_root.clone()));
+        }
+    }
+    for root in &roots {
+        let disabled = root.disabled_root.join(skill_dir_name);
+        if disabled.is_dir() {
+            ensure_dir_within_root(&disabled, &root.disabled_root)?;
+            return Ok((disabled, root.disabled_root.clone()));
+        }
+    }
+    Err(AppError::not_found("Skill directory not found"))
 }
 
 fn ensure_safe_skill_dir_name(skill_dir_name: &str) -> Result<(), AppError> {
@@ -184,9 +233,10 @@ pub async fn add_project(store: State<'_, Arc<SkillStore>>, path: String) -> Res
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let project_path = Path::new(&path);
-        let skills_dir = project_path.join(".claude").join("skills");
-        if !skills_dir.is_dir() {
-            return Err(AppError::invalid_input("Directory does not contain .claude/skills/"));
+        if !project_scanner::has_supported_project_skills_dir(project_path) {
+            return Err(AppError::invalid_input(
+                "Directory does not contain .claude/skills/ or .agents/skills/",
+            ));
         }
 
         let name = project_path
@@ -265,23 +315,7 @@ pub async fn get_project_skill_document(
 ) -> Result<ProjectSkillDocumentDto, AppError> {
     tauri::async_runtime::spawn_blocking(move || {
         ensure_safe_skill_dir_name(&skill_dir_name)?;
-
-        let claude_dir = Path::new(&project_path).join(".claude");
-        let skills_root = claude_dir.join("skills");
-        let disabled_root = claude_dir.join("skills-disabled");
-        let skill_dir = skills_root.join(&skill_dir_name);
-        let skill_dir = if skill_dir.is_dir() {
-            ensure_dir_within_root(&skill_dir, &skills_root)?;
-            skill_dir
-        } else {
-            let disabled = disabled_root.join(&skill_dir_name);
-            if disabled.is_dir() {
-                ensure_dir_within_root(&disabled, &disabled_root)?;
-                disabled
-            } else {
-                return Err(AppError::not_found("Skill directory not found"));
-            }
-        };
+        let (skill_dir, _) = find_skill_dir_in_project(Path::new(&project_path), &skill_dir_name)?;
 
         let candidates = ["SKILL.md", "skill.md", "CLAUDE.md", "README.md"];
         for candidate in &candidates {
@@ -418,16 +452,24 @@ pub async fn export_skill_to_project(
         let dir_name = slugify_skill_dir_name(&skill.name);
         ensure_safe_skill_dir_name(&dir_name)?;
 
-        let claude_dir = Path::new(&project.path).join(".claude");
-        let skills_root = claude_dir.join("skills");
-        let disabled_root = claude_dir.join("skills-disabled");
-        let target_dir = skills_root.join(&dir_name);
+        let project_path = Path::new(&project.path);
+        let preferred_roots = first_existing_skills_root(project_path)
+            .ok_or_else(|| AppError::invalid_input("Project does not contain a supported skills directory"))?;
 
-        if target_dir.strip_prefix(&skills_root).is_err() {
-            return Err(AppError::invalid_input("Invalid skill directory path"));
+        let target_dir = preferred_roots.skills_root.join(&dir_name);
+
+        ensure_dir_within_root(&target_dir, &preferred_roots.skills_root)?;
+
+        for roots in project_layout_roots(project_path) {
+            if roots.skills_root.join(&dir_name).exists() || roots.disabled_root.join(&dir_name).exists() {
+                return Err(AppError::invalid_input(format!(
+                    "Skill \"{}\" already exists in this project",
+                    skill.name
+                )));
+            }
         }
 
-        if target_dir.exists() || disabled_root.join(&dir_name).exists() {
+        if target_dir.exists() {
             return Err(AppError::invalid_input(format!("Skill \"{}\" already exists in this project", skill.name)));
         }
 
@@ -465,15 +507,21 @@ pub async fn update_project_skill_from_center(
         let managed =
             find_best_center_match(skill, &all_managed).ok_or_else(|| AppError::not_found("No matching skill in center"))?;
 
-        let claude_dir = Path::new(&record.path).join(".claude");
-        let skills_root = claude_dir.join("skills");
-        let disabled_root = claude_dir.join("skills-disabled");
         let target_path = PathBuf::from(&skill.path);
-        if target_path.starts_with(&skills_root) {
-            ensure_dir_within_root(&target_path, &skills_root)?;
-        } else if target_path.starts_with(&disabled_root) {
-            ensure_dir_within_root(&target_path, &disabled_root)?;
-        } else {
+        let mut path_is_valid = false;
+        for roots in project_layout_roots(Path::new(&record.path)) {
+            if target_path.starts_with(&roots.skills_root) {
+                ensure_dir_within_root(&target_path, &roots.skills_root)?;
+                path_is_valid = true;
+                break;
+            }
+            if target_path.starts_with(&roots.disabled_root) {
+                ensure_dir_within_root(&target_path, &roots.disabled_root)?;
+                path_is_valid = true;
+                break;
+            }
+        }
+        if !path_is_valid {
             return Err(AppError::invalid_input("Invalid skill directory path"));
         }
 
@@ -500,31 +548,29 @@ pub async fn toggle_project_skill(
             .map_err(AppError::db)?
             .ok_or_else(|| AppError::not_found("Project not found"))?;
 
-        let claude_dir = Path::new(&record.path).join(".claude");
-        let skills_dir = claude_dir.join("skills");
-        let disabled_dir = claude_dir.join("skills-disabled");
+        let roots = project_layout_roots(Path::new(&record.path));
 
         if enabled {
-            let from = disabled_dir.join(&skill_dir_name);
-            let to = skills_dir.join(&skill_dir_name);
-
-            if !from.is_dir() {
-                return Err(AppError::not_found("Skill directory not found in skills-disabled"));
-            }
-            ensure_dir_within_root(&from, &disabled_dir)?;
+            let maybe_roots = roots
+                .iter()
+                .find(|r| r.disabled_root.join(&skill_dir_name).is_dir())
+                .ok_or_else(|| AppError::not_found("Skill directory not found in skills-disabled"))?;
+            let from = maybe_roots.disabled_root.join(&skill_dir_name);
+            let to = maybe_roots.skills_root.join(&skill_dir_name);
+            ensure_dir_within_root(&from, &maybe_roots.disabled_root)?;
             if to.exists() {
                 return Err(AppError::invalid_input("Skill already exists in skills directory"));
             }
             std::fs::rename(&from, &to)?;
         } else {
-            let from = skills_dir.join(&skill_dir_name);
-            let to = disabled_dir.join(&skill_dir_name);
-
-            if !from.is_dir() {
-                return Err(AppError::not_found("Skill directory not found"));
-            }
-            ensure_dir_within_root(&from, &skills_dir)?;
-            std::fs::create_dir_all(&disabled_dir)?;
+            let maybe_roots = roots
+                .iter()
+                .find(|r| r.skills_root.join(&skill_dir_name).is_dir())
+                .ok_or_else(|| AppError::not_found("Skill directory not found"))?;
+            let from = maybe_roots.skills_root.join(&skill_dir_name);
+            let to = maybe_roots.disabled_root.join(&skill_dir_name);
+            ensure_dir_within_root(&from, &maybe_roots.skills_root)?;
+            std::fs::create_dir_all(&maybe_roots.disabled_root)?;
             if to.exists() {
                 return Err(AppError::invalid_input("Skill already exists in skills-disabled directory"));
             }
@@ -551,23 +597,52 @@ pub async fn delete_project_skill(
             .map_err(AppError::db)?
             .ok_or_else(|| AppError::not_found("Project not found"))?;
 
-        let claude_dir = Path::new(&record.path).join(".claude");
-        let skills_root = claude_dir.join("skills");
-        let disabled_root = claude_dir.join("skills-disabled");
-        let skills_dir = skills_root.join(&skill_dir_name);
-        let disabled_dir = disabled_root.join(&skill_dir_name);
-
-        let (target, target_root) = if skills_dir.is_dir() {
-            (skills_dir, skills_root)
-        } else if disabled_dir.is_dir() {
-            (disabled_dir, disabled_root)
-        } else {
-            return Err(AppError::not_found("Skill directory not found"));
-        };
+        let (target, target_root) = find_skill_dir_in_project(Path::new(&record.path), &skill_dir_name)?;
 
         ensure_dir_within_root(&target, &target_root)?;
         std::fs::remove_dir_all(&target)?;
         Ok(())
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_skill_dir_in_project, first_existing_skills_root, project_layout_roots};
+    use std::fs;
+
+    #[test]
+    fn first_existing_skills_root_prefers_claude_then_agents() {
+        let temp = tempfile::tempdir().expect("tempdir should be created");
+        let project = temp.path().join("project");
+
+        fs::create_dir_all(project.join(".agents").join("skills")).expect("agents skills root should exist");
+        let agents_root = first_existing_skills_root(&project).expect("agents root should be selected");
+        assert!(agents_root.skills_root.ends_with(".agents/skills"));
+
+        fs::create_dir_all(project.join(".claude").join("skills")).expect("claude skills root should exist");
+        let preferred_root = first_existing_skills_root(&project).expect("claude root should be selected");
+        assert!(preferred_root.skills_root.ends_with(".claude/skills"));
+    }
+
+    #[test]
+    fn find_skill_dir_supports_agents_and_disabled_roots() {
+        let temp = tempfile::tempdir().expect("tempdir should be created");
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join(".agents").join("skills-disabled").join("demo"))
+            .expect("disabled agents skill dir should exist");
+
+        let (dir, root) = find_skill_dir_in_project(&project, "demo").expect("skill should be found");
+        assert!(dir.ends_with(".agents/skills-disabled/demo"));
+        assert!(root.ends_with(".agents/skills-disabled"));
+    }
+
+    #[test]
+    fn project_layout_roots_includes_claude_and_agents() {
+        let temp = tempfile::tempdir().expect("tempdir should be created");
+        let roots = project_layout_roots(temp.path());
+        assert_eq!(roots.len(), 2);
+        assert!(roots[0].skills_root.ends_with(".claude/skills"));
+        assert!(roots[1].skills_root.ends_with(".agents/skills"));
+    }
 }
